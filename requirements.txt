@@ -1,0 +1,7 @@
+numpy>=1.24
+imagecodecs>=2024.1.1   # BC1/BC3/BC4/BC6H/BC7 texture decode + Snappy
+tifffile>=2024.1.1
+PySide6>=6.5
+# Only needed to run the tests:
+# etcpak>=0.9
+# pytest
