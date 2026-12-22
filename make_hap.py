@@ -127,7 +127,7 @@ def main():
         timescale, delta = timescale * 100, delta * 100
 
     if hdr:
-        fourcc, depth, name, fmt = "HapH", 24, "Hap HDR", TEX_BC6U
+        fourcc, depth, name, fmt = "HapH", 32, "Hap HDR", TEX_BC6U  # depth 32 matches Vidvox
     else:
         fourcc, depth, name, fmt = "Hap7", 24 if args.no_alpha else 32, "Hap R", TEX_BC7
 
