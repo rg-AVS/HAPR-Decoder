@@ -9,6 +9,7 @@ clips into one TIFF per frame at the clip's own resolution.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 
@@ -23,11 +24,17 @@ def run_cli(args) -> int:
     print(f"Frames       {info.frame_count}")
     print(f"TIFF output  {info.output_text}")
 
+    last = {"phase": None}
+
     def show(p):
+        if last["phase"] not in (None, p.phase):
+            sys.stdout.write("\n")
+        last["phase"] = p.phase
+        label = "Checking alpha " if p.phase == "checking" else "Converting     "
         width = 40
         filled = int(width * p.done / max(p.total, 1))
         bar = "#" * filled + "-" * (width - filled)
-        sys.stdout.write(f"\r[{bar}] {p.done}/{p.total}  {p.fps:5.1f} fps")
+        sys.stdout.write(f"\r{label}[{bar}] {p.done}/{p.total}  {p.fps:5.1f} fps")
         sys.stdout.flush()
 
     folder, n = export_tiffs(
@@ -36,9 +43,19 @@ def run_cli(args) -> int:
         subfolder=not args.no_subfolder,
         compression=args.compression,
         keep_alpha=not args.no_alpha,
+        detect_alpha=not args.keep_solid_alpha,
         on_progress=show,
     )
+    if not folder:
+        print("\nStopped before any frames were saved.")
+        return 1
     print(f"\nDone — {n} TIFFs saved to {folder}")
+    if last["phase"] and info.output_kind == "rgba8" and not args.no_alpha and not args.keep_solid_alpha:
+        import tifffile
+
+        first = sorted(f for f in os.listdir(folder) if f.endswith(".tif"))[0]
+        if tifffile.TiffFile(os.path.join(folder, first)).pages[0].shape[-1] == 3:
+            print("Saved as RGB: the alpha was solid on every frame (use --keep-solid-alpha to keep it).")
     return 0
 
 
@@ -50,6 +67,8 @@ def main() -> int:
     parser.add_argument("--no-subfolder", action="store_true",
                         help="Write straight into the output folder")
     parser.add_argument("--no-alpha", action="store_true", help="Drop the alpha channel")
+    parser.add_argument("--keep-solid-alpha", action="store_true",
+                        help="Keep the alpha channel even when it is solid on every frame")
     args = parser.parse_args()
 
     if args.clip and args.output:

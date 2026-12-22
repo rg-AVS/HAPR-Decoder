@@ -40,3 +40,38 @@ def test_hapr_mov_roundtrip():
         assert (info.codec_name, info.frame_count, info.frame_rate_text) == ("HAP R", 3, "25 fps")
         folder, n = export_tiffs(mov, d)
         assert n == 3
+
+
+def _hapr_clip(path, alpha_value_per_frame):
+    w = MovWriter(path, "Hap7", W, H, 2500, 100, 32, "Hap R")
+    for a in alpha_value_per_frame:
+        img = np.zeros((H, W, 4), np.uint8)
+        img[..., 0] = 200
+        img[..., 3] = a
+        w.add(hap_frame(TEX_BC7, encode_bc7(pad4(img))))
+    w.close()
+
+
+def test_alpha_detection():
+    try:
+        import etcpak  # noqa: F401
+    except ImportError:
+        return
+    import tifffile
+
+    from hap_decoder.exporter import scan_alpha
+
+    with tempfile.TemporaryDirectory() as d:
+        solid = os.path.join(d, "solid.mov")
+        _hapr_clip(solid, [255, 254, 255, 255])  # BC7 rounding can leave 254
+        fade = os.path.join(d, "fade.mov")
+        _hapr_clip(fade, [255, 255, 255, 120])  # only the last frame is see-through
+        assert scan_alpha(solid) is False
+        assert scan_alpha(fade) is True
+
+        folder, _ = export_tiffs(solid, d)
+        assert tifffile.imread(os.path.join(folder, "solid_00000.tif")).shape == (H, W, 3)
+        folder, _ = export_tiffs(solid, os.path.join(d, "keep"), detect_alpha=False)
+        assert tifffile.imread(os.path.join(folder, "solid_00000.tif")).shape == (H, W, 4)
+        folder, _ = export_tiffs(fade, d)
+        assert tifffile.imread(os.path.join(folder, "fade_00000.tif")).shape == (H, W, 4)

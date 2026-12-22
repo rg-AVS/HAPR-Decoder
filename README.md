@@ -15,6 +15,13 @@ the progress bar.
 | HAP HDR ("HAP H") | `HapH` | 32-bit float RGB |
 
 Alpha is written as straight (unassociated) alpha, as HAP stores it.
+
+**Solid alpha is left out.** Some encoders, including Vidvox's, mark every HAP R
+clip as having alpha, even RGB-only ones. Before converting a clip with alpha,
+the decoder checks every frame. If no pixel's alpha is below 250 (out of 255),
+it saves plain RGB TIFFs instead. The window runs this check as soon as a clip
+is loaded and shows the result under **Alpha channel**. Turn it off under
+Advanced, or with `--keep-solid-alpha` on the command line.
 Odd sizes (not a multiple of 4) are cropped back to the true resolution.
 
 ## Install

@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .exporter import ClipInfo, Progress, export_tiffs, inspect
+from .exporter import ALPHA_SOLID, ClipInfo, Progress, export_tiffs, inspect, scan_alpha
 from .theme import LABEL_STYLES, STATUS, apply_theme
 
 
@@ -42,15 +42,40 @@ def _clock(seconds: float) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
+class AlphaScanWorker(QObject):
+    """Checks in the background whether any frame actually uses the alpha channel."""
+
+    progress = Signal(object)
+    result = Signal(str, object)  # path, True / False / None
+
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+        self.cancel = threading.Event()
+
+    def run(self):
+        try:
+            found = scan_alpha(self.path, on_progress=self.progress.emit, cancel=self.cancel)
+        except Exception:  # noqa: BLE001 — the export will report decode problems
+            found = None
+        self.result.emit(self.path, found)
+
+
 class ExportWorker(QObject):
     progress = Signal(object)
     finished = Signal(str, int, bool)
     failed = Signal(str)
 
-    def __init__(self, path, out_dir, subfolder, compression, keep_alpha):
+    def __init__(self, path, out_dir, subfolder, compression, keep_alpha, detect_alpha, alpha_in_use):
         super().__init__()
         self.args = (path, out_dir)
-        self.kwargs = dict(subfolder=subfolder, compression=compression, keep_alpha=keep_alpha)
+        self.kwargs = dict(
+            subfolder=subfolder,
+            compression=compression,
+            keep_alpha=keep_alpha,
+            detect_alpha=detect_alpha,
+            alpha_in_use=alpha_in_use,
+        )
         self.cancel = threading.Event()
 
     def run(self):
@@ -78,6 +103,9 @@ class MainWindow(QMainWindow):
         self.info: ClipInfo | None = None
         self.thread: QThread | None = None
         self.worker: ExportWorker | None = None
+        self.scan_thread: QThread | None = None
+        self.scan_worker: AlphaScanWorker | None = None
+        self.alpha_in_use: bool | None = None  # None = not checked yet
 
         root = QWidget()
         lay = QVBoxLayout(root)
@@ -159,6 +187,16 @@ class MainWindow(QMainWindow):
         self.keep_alpha.setChecked(True)
         self.keep_alpha.toggled.connect(self.refresh_estimate)
         alay.addRow("", self.keep_alpha)
+        self.detect_alpha = QCheckBox(
+            "Save as RGB when the alpha is solid on every frame"
+        )
+        self.detect_alpha.setToolTip(
+            f"Some encoders mark every HAP R clip as having alpha. If no frame has alpha "
+            f"below {ALPHA_SOLID} (out of 255), the TIFFs are saved without an alpha channel."
+        )
+        self.detect_alpha.setChecked(self.settings.value("detect_alpha", True, type=bool))
+        self.detect_alpha.toggled.connect(self.on_detect_toggled)
+        alay.addRow("", self.detect_alpha)
         lay.addWidget(adv)
 
         # Progress
@@ -237,7 +275,9 @@ class MainWindow(QMainWindow):
         if not path or (self.info and self.info.path == path):
             return
         self.file_edit.setText(path)
+        self.stop_scan()
         self.info = None
+        self.alpha_in_use = None
         for v in self.fields.values():
             v.setText("—")
         self.progress.setValue(0)
@@ -256,6 +296,7 @@ class MainWindow(QMainWindow):
                     self.out_edit.setText(os.path.dirname(path))
                 self.show_info()
                 self.set_status(f"Ready — {info.frame_count} frames to convert.", "ok")
+                self.start_scan()
         self.update_ready()
 
     def show_info(self):
@@ -266,9 +307,83 @@ class MainWindow(QMainWindow):
         f["fps"].setText(i.frame_rate_text)
         f["length"].setText(i.duration_text)
         f["frames"].setText(f"{i.frame_count:,}")
-        f["alpha"].setText("Yes" if i.has_alpha else "No")
+        self.show_alpha()
         f["size"].setText(_size(i.file_size))
         self.progress.setMaximum(max(i.frame_count, 1))
+        self.refresh_estimate()
+
+    # ------------------------------------------------------------- alpha check
+    def alpha_will_be_dropped(self) -> bool:
+        return (
+            self.info is not None
+            and self.info.output_kind == "rgba8"
+            and self.detect_alpha.isChecked()
+            and self.alpha_in_use is False
+        )
+
+    def show_alpha(self):
+        i = self.info
+        if i is None:
+            return
+        label = self.fields["alpha"]
+        if not i.has_alpha:
+            label.setText("No")
+        elif i.output_kind != "rgba8":
+            label.setText("Yes")
+        elif self.alpha_in_use is True:
+            label.setText("Yes — in use")
+        elif self.alpha_in_use is False:
+            label.setText("None in use — solid on every frame")
+        elif self.scan_thread is not None:
+            label.setText("Yes — checking whether any frame uses it…")
+        else:
+            label.setText("Yes — not checked")
+
+    def start_scan(self):
+        if not self.info or self.info.output_kind != "rgba8" or not self.detect_alpha.isChecked():
+            return
+        if self.alpha_in_use is not None or self.scan_thread is not None:
+            return
+        self.scan_thread = QThread(self)
+        self.scan_worker = AlphaScanWorker(self.info.path)
+        self.scan_worker.moveToThread(self.scan_thread)
+        self.scan_thread.started.connect(self.scan_worker.run)
+        self.scan_worker.progress.connect(self.on_scan_progress)
+        self.scan_worker.result.connect(self.on_scan_result)
+        self.scan_thread.start()
+        self.show_alpha()
+
+    def stop_scan(self):
+        if self.scan_worker:
+            self.scan_worker.cancel.set()
+        if self.scan_thread:
+            self.scan_thread.quit()
+            self.scan_thread.wait()
+        self.scan_thread = None
+        self.scan_worker = None
+
+    def on_scan_progress(self, p: Progress):
+        if self.info and self.alpha_in_use is None and p.done < p.total:
+            self.fields["alpha"].setText(
+                f"Yes — checking whether any frame uses it ({p.done:,} of {p.total:,})…"
+            )
+
+    def on_scan_result(self, path, found):
+        if self.scan_thread:
+            self.scan_thread.quit()
+            self.scan_thread.wait()
+        self.scan_thread = None
+        self.scan_worker = None
+        if self.info and self.info.path == path and found is not None:
+            self.alpha_in_use = found
+        self.show_alpha()
+        self.refresh_estimate()
+
+    def on_detect_toggled(self, checked):
+        self.settings.setValue("detect_alpha", checked)
+        if checked:
+            self.start_scan()
+        self.show_alpha()
         self.refresh_estimate()
 
     def refresh_estimate(self):
@@ -279,6 +394,8 @@ class MainWindow(QMainWindow):
         text = i.output_text
         if kind == "rgba8" and not self.keep_alpha.isChecked():
             text, per = "8-bit RGB (alpha dropped)", i.width * i.height * 3
+        elif self.alpha_will_be_dropped():
+            text, per = "8-bit RGB (alpha is solid, so it's left out)", i.width * i.height * 3
         else:
             per = i.bytes_per_frame()
         self.fields["output"].setText(text)
@@ -300,6 +417,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("out_dir", out)
         self.settings.setValue("subfolder", self.subfolder.isChecked())
         self.settings.setValue("compression", self.compression.currentData())
+        self.stop_scan()  # the export finishes the check itself if it wasn't done
 
         self.progress.setValue(0)
         self.progress.setMaximum(self.info.frame_count)
@@ -310,6 +428,8 @@ class MainWindow(QMainWindow):
             self.subfolder.isChecked(),
             self.compression.currentData(),
             self.keep_alpha.isChecked(),
+            self.detect_alpha.isChecked(),
+            self.alpha_in_use,
         )
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
@@ -331,6 +451,14 @@ class MainWindow(QMainWindow):
 
     def on_progress(self, p: Progress):
         self.progress.setValue(p.done)
+        if p.phase == "checking":
+            self.progress.setFormat("Checking alpha — %v of %m frames")
+            self.set_status(
+                f"Checking whether any frame uses the alpha channel — frame {p.done:,} of {p.total:,}",
+                "live",
+            )
+            return
+        self.progress.setFormat("%v of %m frames")
         self.set_status(
             f"Converting — frame {p.done:,} of {p.total:,} · {p.fps:.1f} frames/s · "
             f"about {_clock(p.seconds_left)} left",
@@ -338,6 +466,7 @@ class MainWindow(QMainWindow):
         )
 
     def _cleanup(self):
+        self.progress.setFormat("%v of %m frames")
         if self.thread:
             self.thread.quit()
             self.thread.wait()
@@ -348,12 +477,37 @@ class MainWindow(QMainWindow):
 
     def on_finished(self, folder, n, cancelled):
         self._cleanup()
+        if not folder:  # stopped during the alpha check, nothing written
+            self.progress.setValue(0)
+            self.set_status("Stopped before any frames were saved.", "warn")
+            return
         self.last_folder = folder
         self.open_btn.setVisible(True)
+        note = ""
+        if (self.info and self.info.output_kind == "rgba8" and self.keep_alpha.isChecked()
+                and self.detect_alpha.isChecked()):
+            # If the export ran the check itself, learn the answer from what it wrote.
+            if self.alpha_in_use is None and n:
+                self.alpha_in_use = self._first_tiff_has_alpha(folder)
+                self.show_alpha()
+                self.refresh_estimate()
+            if self.alpha_in_use is False:
+                note = " Saved as RGB, because the alpha was solid on every frame."
         if cancelled:
-            self.set_status(f"Stopped. {n:,} frames were saved to {folder}.", "warn")
+            self.set_status(f"Stopped. {n:,} frames were saved to {folder}.{note}", "warn")
         else:
-            self.set_status(f"Done — {n:,} TIFFs saved to {folder}.", "ok")
+            self.set_status(f"Done — {n:,} TIFFs saved to {folder}.{note}", "ok")
+
+    def _first_tiff_has_alpha(self, folder):
+        import tifffile
+
+        try:
+            first = sorted(f for f in os.listdir(folder) if f.lower().endswith(".tif"))[0]
+            with tifffile.TiffFile(os.path.join(folder, first)) as t:
+                shape = t.pages[0].shape
+            return len(shape) == 3 and shape[2] == 4
+        except (OSError, IndexError):
+            return None
 
     def on_failed(self, message):
         self._cleanup()
@@ -367,6 +521,7 @@ class MainWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(self.last_folder))
 
     def closeEvent(self, e):
+        self.stop_scan()
         if self.worker:
             self.worker.cancel.set()
         if self.thread:
