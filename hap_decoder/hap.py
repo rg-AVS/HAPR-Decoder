@@ -40,6 +40,8 @@ COMP_NONE = 0xA0
 COMP_SNAPPY = 0xB0
 COMP_CHUNKED = 0xC0
 
+_KNOWN_FORMATS = {TEX_BC1, TEX_BC3, TEX_YCOCG, TEX_BC4, TEX_BC7, TEX_BC6U, TEX_BC6S}
+
 SECTION_MULTI_IMAGE = 0x0D
 SECTION_DECODE_INSTRUCTIONS = 0x01
 SECTION_CHUNK_COMPRESSORS = 0x02
@@ -129,8 +131,12 @@ def parse_frame(sample: bytes) -> list[Texture]:
         pos = start
         while pos < end:
             k, s, e = _section(buf, pos)
-            textures.append(_texture_from_section(buf, k, s, e))
+            # The HAP spec says to skip section types we don't recognise.
+            if (k & 0xF0) in (COMP_NONE, COMP_SNAPPY, COMP_CHUNKED) and (k & 0x0F) in _KNOWN_FORMATS:
+                textures.append(_texture_from_section(buf, k, s, e))
             pos = e
+        if not textures:
+            raise HapError("Frame has no image section this decoder understands.")
         return textures
     return [_texture_from_section(buf, kind, start, end)]
 

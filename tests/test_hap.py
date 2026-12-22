@@ -154,6 +154,13 @@ def test_hap_q_alpha_multi_image():
     _check_close(out[..., :3], src[..., :3], 24)
 
 
+def test_unknown_section_in_multi_image_is_skipped():
+    pw, ph = (W + 3) // 4, (H + 3) // 4
+    tex = bc6h_constant_block(300, 300, 300) * (pw * ph)
+    frame = section(0x0D, section(0x7E, b"future data") + hap_section(0x02, tex))
+    assert decode_frame(frame, W, H).shape == (H, W, 3)
+
+
 def test_hap_alpha_only():
     if etcpak is None:
         return
