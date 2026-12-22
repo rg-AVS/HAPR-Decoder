@@ -44,6 +44,27 @@ python main.py clip.mov D:\Stills --compression lzw
 Frames are named `<clip>_00000.tif`, `<clip>_00001.tif`… inside a folder named
 after the clip (turn this off with the checkbox or `--no-subfolder`).
 
+## Making HAP R and HAP HDR test clips
+
+`make_hap.py` writes HAP R (`Hap7`) and HAP HDR (`HapH`) .mov files, either from a
+built-in test pattern or from any clip / image sequence FFmpeg can read.
+
+```bash
+pip install etcpak
+```
+
+```bash
+python make_hap.py hapr test_hapr.mov
+python make_hap.py hapr test_hapr_rgb.mov --no-alpha --size 3840x2160 --fps 50
+python make_hap.py haphdr test_hdr.mov
+python make_hap.py haphdr shot_hdr.mov --input shot.%04d.exr --fps 25
+```
+
+The HAP R pattern has an alpha fade; the HDR pattern has a ramp running up to
+16.0 (four stops over white) and a 4.0 square. The HDR encoder is a simple
+built-in one meant for test clips, not for show content. Converting from
+`--input` needs `ffmpeg` on the PATH.
+
 ## Tests
 
 ```bash

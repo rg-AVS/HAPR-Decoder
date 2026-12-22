@@ -6,3 +6,4 @@ dist/
 build/
 *.spec
 .pytest_cache/
+samples/
